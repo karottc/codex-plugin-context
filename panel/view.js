@@ -153,6 +153,18 @@ function renderHudPills(snap) {
   $('hud-model-chip').title = `${model.id} · 窗口 ${formatTokens(model.contextWindow)}`;
 }
 
+function renderGitBranch({ branch, detached, branchFromLog }) {
+  const pill = $('hud-git-pill');
+  const text = $('hud-git-text');
+  const label = detached ? '分离 HEAD' : branchFromLog ? '会话记录的 Git 分支' : '当前 Git 分支';
+  const value = branch ? (detached ? '@' + branch : branch) : '';
+  const title = value ? label + ' · ' + value : '';
+  if (pill.title === title && text.textContent === value) return;
+  pill.classList.toggle('hidden', !value);
+  pill.title = title;
+  text.textContent = value;
+}
+
 function renderOverview(snap) {
   const { occupancy: occ, model } = snap;
   const pctText = occ.contextWindow ? occ.percent.toFixed(1) + '%' : '—';
@@ -193,9 +205,6 @@ function renderOverview(snap) {
     occ.compactions.length +
     ' 次' +
     (occ.awaitingUsage ? ' · 等待更新，暂显示压缩前用量' : '');
-  $('hud-git-pill').classList.toggle('hidden', !snap.branch);
-  $('hud-git-pill').title = (snap.branchFromLog ? '会话记录的 Git 分支 · ' : '当前 Git 分支 · ') + (snap.branch || '');
-  $('hud-git-text').textContent = snap.branch || '';
   renderBreakdown(snap);
   renderHudPills(snap);
 }
@@ -429,9 +438,10 @@ function accept(snap) {
   if (!snap.unchanged) {
     state.lastEtag = snap.etag || '';
     renderSnapshot(snap);
+    trackGit(snap);
   }
   $('live-badge').classList.remove('stale');
-  $('live-badge').title = '前台每 1.5 秒检查更新';
+  $('live-badge').title = '面板可见时，用量每 1.5 秒刷新，Git 分支每 5 秒刷新';
 }
 
 function disconnected(reason) {

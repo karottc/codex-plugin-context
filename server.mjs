@@ -6,6 +6,7 @@ import {
 import { readFileSync } from 'node:fs';
 import { serveShared } from './transport.mjs';
 import { readMeter, summary } from './analyzer.mjs';
+import { readGitBranch } from './reader.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const { version } = JSON.parse(read('./plugin.json'));
@@ -86,6 +87,18 @@ function createSession() {
         },
         _meta: { ui: { visibility: ['app'] } },
       },
+      {
+        name: 'refresh_git_branch',
+        title: '刷新 Git 分支',
+        annotations,
+        description: 'Read the current Git branch for the displayed workspace.',
+        inputSchema: {
+          type: 'object',
+          properties: { conversationId: properties.conversationId },
+          additionalProperties: false,
+        },
+        _meta: { ui: { visibility: ['app'] } },
+      },
     ],
   }));
   server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources: [resource] }));
@@ -99,15 +112,20 @@ function createSession() {
   });
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const refresh = params.name === 'refresh_context_card';
-    if (!refresh && params.name !== 'show_context_card') throw new Error('Unknown tool');
     const args = params.arguments || {};
     // Codex app-server supplies this on each tools/call, including an empty entrypoint call.
     // Never share a "last active" ID between instances or fall back to another thread.
     const hostId = params._meta?.threadId || process.env.CODEX_THREAD_ID;
+    if (params.name === 'refresh_git_branch') {
+      const git = await readGitBranch(args.conversationId || hostId);
+      return { content: [], _meta: { git } };
+    }
+    if (!refresh && params.name !== 'show_context_card') throw new Error('Unknown tool');
     const snap = await readMeter({
       conversationId: args.conversationId || hostId,
       windowOverride: args.windowOverride,
       etag: refresh ? args.etag : null,
+      includeGit: !refresh,
     });
     if (typeof hostId === 'string' && /^[0-9a-f-]{36}$/i.test(hostId)) snap.hostId = hostId;
     // Only aggregate values go to the model. Keep previews in component-only metadata.

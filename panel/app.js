@@ -38,6 +38,7 @@ const state = {
 
   clockSkewMs: 0,
   liveTickTimer: null,
+  gitTarget: null,
 
   conversations: [],
   timer: null,
@@ -46,6 +47,7 @@ const state = {
 };
 
 const POLL_MS = 1500;
+const GIT_POLL_MS = 5000;
 const app = new App({ name: 'Context Meter', version }, {});
 const dark = matchMedia('(prefers-color-scheme: dark)');
 function theme(ctx = {}) {
@@ -95,12 +97,58 @@ function scheduleNext() {
   if (!document.hidden) state.timer = setTimeout(() => poll(false), POLL_MS);
 }
 
+function scheduleGit(target) {
+  if (target === state.gitTarget && !document.hidden && app.getHostCapabilities()?.serverTools) {
+    target.timer = setTimeout(refreshGit, GIT_POLL_MS);
+  }
+}
+
+async function refreshGit() {
+  const target = state.gitTarget;
+  if (!target || target.busy || document.hidden || !app.getHostCapabilities()?.serverTools) return;
+  clearTimeout(target.timer);
+  target.busy = true;
+  try {
+    const result = await app.callServerTool({
+      name: 'refresh_git_branch',
+      arguments: { conversationId: target.conversationId },
+    });
+    const git = result._meta?.git;
+    // A previous panel selection may have finished its request after a switch.
+    if (target === state.gitTarget && git?.conversationId === target.conversationId &&
+        git.workspaceId === target.workspaceId) renderGitBranch(git);
+  } catch {
+    // A transient Git failure must not interrupt the usage poll.
+  } finally {
+    target.busy = false;
+    scheduleGit(target);
+  }
+}
+
+function trackGit(snap) {
+  const { conversationId, workspaceId } = snap;
+  const old = state.gitTarget;
+  if (old && old.conversationId === conversationId && old.workspaceId === workspaceId) return;
+  clearTimeout(old?.timer);
+  state.gitTarget = null;
+  renderGitBranch(snap);
+  if (!workspaceId) return;
+  state.gitTarget = { conversationId, workspaceId };
+  if (snap.branch === undefined) refreshGit();
+  else scheduleGit(state.gitTarget);
+}
+
 function connect(onInput) {
   theme();
   dark.addEventListener('change', () => theme(app.getHostContext()));
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) poll(false);
-    else clearTimeout(state.timer);
+    if (document.hidden) {
+      clearTimeout(state.timer);
+      clearTimeout(state.gitTarget?.timer);
+    } else {
+      poll(false);
+      refreshGit();
+    }
   });
   app.ontoolinput = ({ arguments: args }) => onInput(args);
   app.ontoolresult = (res) => {
@@ -191,6 +239,7 @@ $('reset-conv-btn').addEventListener('click', () => {
 $('refresh-btn').addEventListener('click', () => {
   state.lastEtag = '';
   poll(true);
+  refreshGit();
 });
 
 bindTurnControls();

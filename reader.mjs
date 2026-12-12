@@ -7,9 +7,10 @@ import { Meter, count } from './meter.mjs';
 import { sessions, sessionFiles, uuid, invalidateSessions } from './sessions.mjs';
 
 const readers = new Map();
-// A panel may still be polling after its heavy log parser has been evicted.
-// Keep just the working directory for those checks, never send it to the panel.
+// Git polling should not reopen a transcript, even after its parser is evicted.
+// The panel only sees a revision number, never the working directory.
 const workspaces = new Map();
+let workspaceRevision = 0;
 
 async function readGitLine(path) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -27,7 +28,7 @@ async function readGitLine(path) {
 // Read only the nearest checkout's HEAD. A linked worktree or submodule
 // has a .git file pointing at its own git directory, possibly via a relative path.
 async function currentBranch(cwd) {
-  if (!cwd || !isAbsolute(cwd)) return '';
+  if (!cwd || !isAbsolute(cwd)) return null;
   try {
     let dir = await realpath(cwd);
     while (true) {
@@ -39,21 +40,37 @@ async function currentBranch(cwd) {
         let gitDir = marker;
         if (st.isFile()) {
           const pointer = /^gitdir: (.+)$/.exec(await readGitLine(marker));
-          if (!pointer) return '';
+          if (!pointer) return null;
           gitDir = resolve(dir, pointer[1]);
-        } else if (!st.isDirectory()) return '';
+        } else if (!st.isDirectory()) return null;
         const head = await readGitLine(join(gitDir, 'HEAD'));
-        return /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1] || '';
+        const branch = /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1];
+        if (branch) return { branch, detached: false };
+        // Detached HEAD contains a full SHA-1 or SHA-256 object ID.
+        if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) {
+          return { branch: head.slice(0, 7), detached: true };
+        }
+        return null;
       }
       const parent = dirname(dir);
-      if (parent === dir) return '';
+      if (parent === dir) return null;
       dir = parent;
     }
   } catch {
     // A moved or inaccessible checkout must not break usage reporting.
-    return '';
+    return null;
   }
 }
+
+export async function readGitBranch(conversationId) {
+  if (typeof conversationId !== 'string' || !uuid.test(conversationId)) return null;
+  const id = conversationId.toLowerCase();
+  const workspace = workspaces.get(id);
+  if (!workspace?.cwd) return null;
+  const git = await currentBranch(workspace.cwd);
+  return { conversationId: id, workspaceId: workspace.revision, branch: git?.branch || '', detached: !!git?.detached };
+}
+
 // Keep only the unfinished line and aggregates. Count the history cut in
 // decompressed bytes, including newlines and skipped large records.
 const MAX_LINE = 4 * 1024 * 1024;
@@ -125,12 +142,9 @@ async function update(id, files, windowOverride, etag, conversations) {
   const { file, st } = parts.at(-1);
   const signature = parts.map(({ st }) => [st.ino, st.size, st.mtimeMs].join(':'));
   const key = [id, ...signature, count(windowOverride)].join(':');
-  // Git can change even if Codex has not appended a single log record.
-  let branch;
-  if (workspaces.has(id) && typeof etag === 'string' && etag.startsWith(key + '|')) {
-    branch = await currentBranch(workspaces.get(id));
-    if (etag === key + '|' + branch) return { unchanged: true, conversations };
-  }
+  // A second panel may have recreated an evicted workspace with a new revision.
+  let workspace = workspaces.get(id);
+  if (workspace && etag === key + ':' + workspace.revision) return { unchanged: true, conversations };
   const baseKey = signature.slice(0, -1).join(':');
   let r = readers.get(id);
   readers.delete(id);
@@ -145,17 +159,19 @@ async function update(id, files, windowOverride, etag, conversations) {
   readers.set(id, r);
   if (readers.size > 4) readers.delete(readers.keys().next().value);
   const { cwd } = r.meter;
+  if (!workspace || workspace.cwd !== cwd) workspace = { cwd, revision: ++workspaceRevision };
   workspaces.delete(id);
-  workspaces.set(id, cwd);
+  workspaces.set(id, workspace);
   if (workspaces.size > 64) workspaces.delete(workspaces.keys().next().value);
-  branch ??= await currentBranch(cwd);
   const snapshot = r.meter.snapshot(id, windowOverride);
-  if (cwd) snapshot.branch = branch;
-  else if (snapshot.branch) snapshot.branchFromLog = true;
-  return { ...snapshot, etag: key + '|' + branch, conversations };
+  if (cwd) {
+    snapshot.workspaceId = workspace.revision;
+    delete snapshot.branch;
+  } else if (snapshot.branch) snapshot.branchFromLog = true;
+  return { ...snapshot, etag: key + ':' + workspace.revision, conversations };
 }
 
-export async function readMeter({ conversationId, windowOverride = 0, etag } = {}) {
+export async function readMeter({ conversationId, windowOverride = 0, etag, includeGit = true } = {}) {
   const requested = conversationId || process.env.CODEX_THREAD_ID;
   const conversations = sessions();
   const empty = (reason) => ({ found: false, reason, conversations });
@@ -169,7 +185,10 @@ export async function readMeter({ conversationId, windowOverride = 0, etag } = {
     () => update(id, files, windowOverride, etag, conversations));
   pendingReads.set(id, current);
   try {
-    return await current;
+    const snap = await current;
+    // Include Git in the initial card for hosts that only support snapshots.
+    if (includeGit && snap.workspaceId) Object.assign(snap, await readGitBranch(id));
+    return snap;
   } catch (error) {
     if (error.message === 'zstd unsupported') return empty('读取压缩会话需要支持 Zstd 的 Node.js 版本。');
     if (error.message === 'thread mismatch') return empty('日志中的会话 ID 与所选会话不一致。');
