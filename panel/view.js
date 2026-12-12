@@ -153,13 +153,35 @@ function renderHudPills(snap) {
   $('hud-model-chip').title = `${model.id} · 窗口 ${formatTokens(model.contextWindow)}`;
 }
 
-function renderGitBranch({ branch, detached, branchFromLog }) {
+function renderGitBranch({ branch, detached, branchFromLog, repos = [] }) {
   const pill = $('hud-git-pill');
   const text = $('hud-git-text');
+  const multi = repos.length > 1;
+  if (multi) {
+    const counts = new Map();
+    const labels = repos.map((repo) => {
+      const n = (counts.get(repo.repoName) || 0) + 1;
+      counts.set(repo.repoName, n);
+      const name = n === 1 ? repo.repoName : repo.repoName + ' #' + n;
+      return name + ':' + (repo.detached ? '@' : '') + repo.branch;
+    });
+    const title = labels.join('\n');
+    if (pill.title === title && pill.classList.contains('multi')) return;
+    pill.classList.remove('hidden');
+    pill.classList.add('multi');
+    pill.title = title;
+    text.replaceChildren(...labels.map((label) => {
+      const item = document.createElement('bdi');
+      item.textContent = label;
+      return item;
+    }));
+    return;
+  }
   const label = detached ? '分离 HEAD' : branchFromLog ? '会话记录的 Git 分支' : '当前 Git 分支';
   const value = branch ? (detached ? '@' + branch : branch) : '';
   const title = value ? label + ' · ' + value : '';
   if (pill.title === title && text.textContent === value) return;
+  pill.classList.remove('multi');
   pill.classList.toggle('hidden', !value);
   pill.title = title;
   text.textContent = value;

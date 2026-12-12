@@ -1,6 +1,6 @@
 import { createReadStream, statSync, constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
 import { Meter, count } from './meter.mjs';
@@ -8,9 +8,21 @@ import { sessions, sessionFiles, uuid, invalidateSessions } from './sessions.mjs
 
 const readers = new Map();
 // Git polling should not reopen a transcript, even after its parser is evicted.
-// The panel only sees a revision number, never the working directory.
+// Only display names and a revision number reach the panel, never full paths.
 const workspaces = new Map();
 let workspaceRevision = 0;
+
+function workspacePaths({ cwd, workspaceRoots }, id) {
+  const paths = new Set();
+  for (const path of [cwd, ...workspaceRoots]) {
+    if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) continue;
+    const dir = resolve(path);
+    // Codex also grants each thread a generated output directory.
+    if (path !== cwd && basename(dir) === id && /\/visualizations\/\d{4}\/\d{2}\/\d{2}$/.test(dirname(dir))) continue;
+    paths.add(dir);
+  }
+  return [...paths];
+}
 
 async function readGitLine(path) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -27,11 +39,13 @@ async function readGitLine(path) {
 
 // Read only the nearest checkout's HEAD. A linked worktree or submodule
 // has a .git file pointing at its own git directory, possibly via a relative path.
-async function currentBranch(cwd) {
-  if (!cwd || !isAbsolute(cwd)) return null;
+async function currentBranch(cwd, visited) {
   try {
     let dir = await realpath(cwd);
     while (true) {
+      // Overlapping roots and symlinks need only one walk and one HEAD read.
+      if (visited.has(dir)) return null;
+      visited.add(dir);
       const marker = join(dir, '.git');
       const st = await lstat(marker).catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -45,10 +59,10 @@ async function currentBranch(cwd) {
         } else if (!st.isDirectory()) return null;
         const head = await readGitLine(join(gitDir, 'HEAD'));
         const branch = /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1];
-        if (branch) return { branch, detached: false };
+        if (branch) return { repoName: basename(dir), branch, detached: false };
         // Detached HEAD contains a full SHA-1 or SHA-256 object ID.
         if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) {
-          return { branch: head.slice(0, 7), detached: true };
+          return { repoName: basename(dir), branch: head.slice(0, 7), detached: true };
         }
         return null;
       }
@@ -66,9 +80,16 @@ export async function readGitBranch(conversationId) {
   if (typeof conversationId !== 'string' || !uuid.test(conversationId)) return null;
   const id = conversationId.toLowerCase();
   const workspace = workspaces.get(id);
-  if (!workspace?.cwd) return null;
-  const git = await currentBranch(workspace.cwd);
-  return { conversationId: id, workspaceId: workspace.revision, branch: git?.branch || '', detached: !!git?.detached };
+  if (!workspace?.paths.length) return null;
+  const visited = new Set();
+  const repos = [];
+  for (const path of workspace.paths) {
+    const repo = await currentBranch(path, visited);
+    if (repo) repos.push(repo);
+  }
+  // Preserve the single-branch fields for existing clients.
+  return { conversationId: id, workspaceId: workspace.revision, repos,
+    branch: repos[0]?.branch || '', detached: !!repos[0]?.detached };
 }
 
 // Keep only the unfinished line and aggregates. Count the history cut in
@@ -122,7 +143,7 @@ async function ingestPart(parts, i, r, id, limit = Infinity) {
               id, base.end_byte_offset);
           }
         }
-        if (event?.payload) r.meter.ingest(event);
+        if (event?.payload) r.meter.ingest(event, id);
         r.skip = false;
         r.skippedEvent = undefined;
         start = end + 1;
@@ -158,13 +179,15 @@ async function update(id, files, windowOverride, etag, conversations) {
   r.time = st.mtimeMs;
   readers.set(id, r);
   if (readers.size > 4) readers.delete(readers.keys().next().value);
-  const { cwd } = r.meter;
-  if (!workspace || workspace.cwd !== cwd) workspace = { cwd, revision: ++workspaceRevision };
+  const paths = workspacePaths(r.meter, id);
+  if (!workspace || workspace.paths.length !== paths.length || paths.some((path, i) => path !== workspace.paths[i])) {
+    workspace = { paths, revision: ++workspaceRevision };
+  }
   workspaces.delete(id);
   workspaces.set(id, workspace);
   if (workspaces.size > 64) workspaces.delete(workspaces.keys().next().value);
   const snapshot = r.meter.snapshot(id, windowOverride);
-  if (cwd) {
+  if (paths.length) {
     snapshot.workspaceId = workspace.revision;
     delete snapshot.branch;
   } else if (snapshot.branch) snapshot.branchFromLog = true;

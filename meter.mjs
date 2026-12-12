@@ -12,6 +12,7 @@ const ranked = (map) =>
 const inc = (m, k) => m.set(k, (m.get(k) || 0) + 1);
 
 export class Meter {
+  workspaceRoots = [];
   parts = blank();
   turns = [];
   timeline = [];
@@ -57,13 +58,24 @@ export class Meter {
     t.durationMs = t.durationExact ? count(p.duration_ms) : Math.max(0, ms - t.startMs);
   }
 
-  ingest({ type, timestamp, payload: p }) {
+  ingest({ type, timestamp, payload: p }, threadId) {
     if (!p) return;
     const ms = Date.parse(timestamp) || 0;
     const event = type === 'event_msg' ? p.type : type;
-    // Only use the selected conversation's workspace, never the plugin's cwd.
-    if ((event === 'session_meta' || event === 'turn_context') && typeof p.cwd === 'string' && p.cwd) {
-      this.cwd = p.cwd;
+    // Settings are a replacement, not an accumulation of past directories.
+    // Never infer workspace roots from commands, messages or write permissions.
+    let settings;
+    if (type === 'session_meta' || type === 'turn_context') settings = p;
+    if (type === 'event_msg' && event === 'thread_settings_applied' &&
+        (!p.thread_id || p.thread_id === threadId)) settings = p.thread_settings;
+    if (settings) {
+      if (typeof settings.cwd === 'string' && settings.cwd && settings.cwd !== this.cwd) {
+        this.cwd = settings.cwd;
+        this.workspaceRoots = [];
+      }
+      if (Array.isArray(settings.runtime_workspace_roots)) {
+        this.workspaceRoots = settings.runtime_workspace_roots;
+      }
     }
     if (event === 'session_meta') {
       this.branch = typeof p.git?.branch === 'string' ? p.git.branch : '';

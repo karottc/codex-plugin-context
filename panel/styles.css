@@ -522,6 +522,25 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.hud-git-pill.multi {
+  order: 1;
+  flex: 1 1 100%;
+  max-width: 100%;
+  border-radius: 7px;
+  padding-block: 5px;
+  gap: 7px;
+}
+.hud-git-pill.multi span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.hud-git-pill.multi bdi {
+  max-width: 100%;
+}
 .hud-model-chip {
   margin-left: auto;
   font-size: 11px;

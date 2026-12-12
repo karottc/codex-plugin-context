@@ -89,9 +89,9 @@ function createSession() {
       },
       {
         name: 'refresh_git_branch',
-        title: '刷新 Git 分支',
+        title: '刷新工作区 Git 分支',
         annotations,
-        description: 'Read the current Git branch for the displayed workspace.',
+        description: 'Read the current branch of each repository in the selected conversation’s workspace.',
         inputSchema: {
           type: 'object',
           properties: { conversationId: properties.conversationId },
