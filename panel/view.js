@@ -194,6 +194,7 @@ function renderOverview(snap) {
     ' 次' +
     (occ.awaitingUsage ? ' · 等待更新，暂显示压缩前用量' : '');
   $('hud-git-pill').classList.toggle('hidden', !snap.branch);
+  $('hud-git-pill').title = (snap.branchFromLog ? '会话记录的 Git 分支 · ' : '当前 Git 分支 · ') + (snap.branch || '');
   $('hud-git-text').textContent = snap.branch || '';
   renderBreakdown(snap);
   renderHudPills(snap);

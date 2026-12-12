@@ -1,10 +1,59 @@
 import { createReadStream, statSync, constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
 import { Meter, count } from './meter.mjs';
 import { sessions, sessionFiles, uuid, invalidateSessions } from './sessions.mjs';
 
 const readers = new Map();
+// A panel may still be polling after its heavy log parser has been evicted.
+// Keep just the working directory for those checks, never send it to the panel.
+const workspaces = new Map();
+
+async function readGitLine(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = await file.stat();
+    if (!st.isFile() || !st.size || st.size > 8192) return '';
+    const buf = Buffer.alloc(st.size);
+    const { bytesRead } = await file.read(buf);
+    return buf.toString('utf8', 0, bytesRead).replace(/\r?\n$/, '');
+  } finally {
+    await file.close();
+  }
+}
+
+// Read only the nearest checkout's HEAD. A linked worktree or submodule
+// has a .git file pointing at its own git directory, possibly via a relative path.
+async function currentBranch(cwd) {
+  if (!cwd || !isAbsolute(cwd)) return '';
+  try {
+    let dir = await realpath(cwd);
+    while (true) {
+      const marker = join(dir, '.git');
+      const st = await lstat(marker).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (st) {
+        let gitDir = marker;
+        if (st.isFile()) {
+          const pointer = /^gitdir: (.+)$/.exec(await readGitLine(marker));
+          if (!pointer) return '';
+          gitDir = resolve(dir, pointer[1]);
+        } else if (!st.isDirectory()) return '';
+        const head = await readGitLine(join(gitDir, 'HEAD'));
+        return /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1] || '';
+      }
+      const parent = dirname(dir);
+      if (parent === dir) return '';
+      dir = parent;
+    }
+  } catch {
+    // A moved or inaccessible checkout must not break usage reporting.
+    return '';
+  }
+}
 // Keep only the unfinished line and aggregates. Count the history cut in
 // decompressed bytes, including newlines and skipped large records.
 const MAX_LINE = 4 * 1024 * 1024;
@@ -76,7 +125,12 @@ async function update(id, files, windowOverride, etag, conversations) {
   const { file, st } = parts.at(-1);
   const signature = parts.map(({ st }) => [st.ino, st.size, st.mtimeMs].join(':'));
   const key = [id, ...signature, count(windowOverride)].join(':');
-  if (key === etag) return { unchanged: true, conversations };
+  // Git can change even if Codex has not appended a single log record.
+  let branch;
+  if (workspaces.has(id) && typeof etag === 'string' && etag.startsWith(key + '|')) {
+    branch = await currentBranch(workspaces.get(id));
+    if (etag === key + '|' + branch) return { unchanged: true, conversations };
+  }
   const baseKey = signature.slice(0, -1).join(':');
   let r = readers.get(id);
   readers.delete(id);
@@ -90,7 +144,15 @@ async function update(id, files, windowOverride, etag, conversations) {
   r.time = st.mtimeMs;
   readers.set(id, r);
   if (readers.size > 4) readers.delete(readers.keys().next().value);
-  return { ...r.meter.snapshot(id, windowOverride), etag: key, conversations };
+  const { cwd } = r.meter;
+  workspaces.delete(id);
+  workspaces.set(id, cwd);
+  if (workspaces.size > 64) workspaces.delete(workspaces.keys().next().value);
+  branch ??= await currentBranch(cwd);
+  const snapshot = r.meter.snapshot(id, windowOverride);
+  if (cwd) snapshot.branch = branch;
+  else if (snapshot.branch) snapshot.branchFromLog = true;
+  return { ...snapshot, etag: key + '|' + branch, conversations };
 }
 
 export async function readMeter({ conversationId, windowOverride = 0, etag } = {}) {

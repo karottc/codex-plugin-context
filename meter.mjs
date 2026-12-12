@@ -61,6 +61,10 @@ export class Meter {
     if (!p) return;
     const ms = Date.parse(timestamp) || 0;
     const event = type === 'event_msg' ? p.type : type;
+    // Only use the selected conversation's workspace, never the plugin's cwd.
+    if ((event === 'session_meta' || event === 'turn_context') && typeof p.cwd === 'string' && p.cwd) {
+      this.cwd = p.cwd;
+    }
     if (event === 'session_meta') {
       this.branch = typeof p.git?.branch === 'string' ? p.git.branch : '';
       return;
