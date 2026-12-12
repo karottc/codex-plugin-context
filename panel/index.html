@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="compact">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Context Meter</title>
+  <!--STYLE-->
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <svg class="brand-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <circle class="ring-track" cx="8" cy="8" r="6"/>
+            <circle id="header-ring-fill" class="ring-fill" cx="8" cy="8" r="6"
+                    stroke-dasharray="37.7" stroke-dashoffset="37.7" transform="rotate(-90 8 8)"/>
+          </svg>
+          <span class="brand-title">Context</span>
+          <span id="header-pct" class="brand-pct">—</span>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="mode-switch" role="group" aria-label="显示模式">
+            <button id="mode-compact-btn" type="button" class="mode-btn active" aria-pressed="true">紧凑</button>
+            <button id="mode-detail-btn" type="button" class="mode-btn" aria-pressed="false">详细</button>
+          </div>
+          <span id="live-badge" class="live-badge" title="每 1.5 秒自动刷新">
+            <span class="live-dot"></span>
+          </span>
+          <button id="controls-toggle-btn" type="button" class="icon-btn" title="切换会话或窗口上限" aria-label="切换会话或窗口上限" aria-expanded="false">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3"/>
+            </svg>
+          </button>
+          <button id="refresh-btn" type="button" class="icon-btn" title="立即刷新" aria-label="立即刷新">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.61"/>
+              <path d="M13.5 2.75v2.75h-2.75"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="controls-drawer" class="controls-drawer">
+        <div class="controls-row">
+          <select id="conv-select" class="select-control" aria-label="选择会话" title="切换查看其他本地会话"></select>
+          <select id="window-select" class="select-control select-compact" aria-label="上下文窗口上限" title="模型上下文窗口大小（可手动覆盖）">
+            <option value="0">自动窗口</option>
+            <option value="128000">128K</option>
+            <option value="200000">200K</option>
+            <option value="258400">258.4K</option>
+            <option value="400000">400K</option>
+            <option value="512000">512K</option>
+            <option value="1000000">1M</option>
+            <option value="2000000">2M</option>
+          </select>
+        </div>
+        <div id="model-meta" class="model-meta hidden">
+          <span id="model-pill" class="meta-pill"></span>
+          <span id="source-pill" class="meta-pill meta-pill-muted"></span>
+          <button id="reset-conv-btn" type="button" class="link-btn hidden">跟随当前会话</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="loading" class="state-box">
+      <div class="skeleton-card"></div>
+      <div class="skeleton-card short"></div>
+    </main>
+
+    <main id="empty" class="state-box hidden">
+      <div class="empty-icon" aria-hidden="true">◎</div>
+      <p id="empty-title" class="empty-title">暂无上下文数据</p>
+      <div id="empty-timer" class="empty-timer hidden"></div>
+      <p id="empty-desc" class="empty-desc">等待当前对话生成第一条模型响应后，将自动展示上下文占用与 Token 明细。</p>
+    </main>
+
+    <main id="content" class="content hidden">
+      <!-- 1. Hero Context Occupancy Card (dsh ContextMeter) -->
+      <section class="card hero-card" aria-label="上下文占用">
+        <div class="card-header">
+          <div class="meter-headline">
+            <svg class="hero-ring" width="20" height="20" viewBox="0 0 22 22" aria-hidden="true">
+              <circle class="ring-track" cx="11" cy="11" r="8.5"/>
+              <circle id="hero-ring-fill" class="ring-fill" cx="11" cy="11" r="8.5"
+                      stroke-dasharray="53.41" stroke-dashoffset="53.41" transform="rotate(-90 11 11)"/>
+            </svg>
+            <div class="headline-stack">
+              <div class="headline-text">上下文已用 <strong id="occ-percent" class="num-strong">0%</strong></div>
+              <div id="occ-sub" class="sub-text">剩余 —</div>
+            </div>
+          </div>
+          <div class="meter-figures">
+            <div id="occ-figures" class="figures-main">— / —</div>
+
+          </div>
+        </div>
+
+        <div id="window-bar" class="window-bar" title="占总上下文窗口比例">
+          <div id="window-bar-fill" class="window-bar-fill"></div>
+
+        </div>
+
+        <div class="section-label-row">
+          <span class="section-label">上下文构成（估算）</span>
+          <span class="section-hint">按最近一次模型记录</span>
+        </div>
+
+        <div id="breakdown-bar" class="breakdown-bar" role="img" aria-label="上下文构成比例条"></div>
+
+        <dl id="breakdown-rows" class="kv-list"></dl>
+
+        <div id="compaction-banner" class="notice-chip hidden"></div>
+
+        <!-- dsh-style StatsPills quick summary strip inside compact HUD -->
+        <div class="hud-pills" aria-label="快捷统计摘要">
+          <button type="button" class="hud-pill" data-toggle-section="sec-usage" title="点击展开/收起 Token 用量明细">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <ellipse cx="8" cy="3.5" rx="5.25" ry="2"/>
+              <path d="M2.75 3.5v4.5c0 1.1 2.35 2 5.25 2s5.25-.9 5.25-2V3.5"/>
+              <path d="M2.75 8v4.5c0 1.1 2.35 2 5.25 2s5.25-.9 5.25-2V8"/>
+            </svg>
+            <span id="hud-usage-text">—</span>
+          </button>
+          <button type="button" class="hud-pill" data-toggle-section="sec-stats" title="点击展开/收起会话统计">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="6"/>
+              <path d="M8 4.75V8l2.25 1.5"/>
+            </svg>
+            <span id="hud-stats-text">—</span>
+          </button>
+          <span id="hud-git-pill" class="hud-git-pill hidden" title="会话开始时的 Git 分支">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="5" cy="3.5" r="1.75"/>
+              <circle cx="5" cy="12.5" r="1.75"/>
+              <circle cx="11.5" cy="6.5" r="1.75"/>
+              <path d="M5 5.25v5.5M11.5 8.25c0 2-1.5 2.75-6.5 2.75"/>
+            </svg>
+            <span id="hud-git-text"></span>
+          </span>
+          <span id="hud-model-chip" class="hud-model-chip"></span>
+        </div>
+      </section>
+
+      <!-- 2. Token Usage & Cache Card (collapsible in compact mode) -->
+      <details id="sec-usage" class="card collapsible">
+        <summary class="card-summary">
+          <span class="card-title">
+            <svg class="title-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <ellipse cx="8" cy="3.5" rx="5.25" ry="2"/>
+              <path d="M2.75 3.5v4.5c0 1.1 2.35 2 5.25 2s5.25-.9 5.25-2V3.5"/>
+              <path d="M2.75 8v4.5c0 1.1 2.35 2 5.25 2s5.25-.9 5.25-2V8"/>
+            </svg>
+            Token 用量
+          </span>
+          <span class="summary-right">
+            <span id="usage-total" class="card-title-val">—</span>
+            <svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+          </span>
+        </summary>
+
+        <div class="card-body">
+          <div class="cache-summary">
+            <div class="cache-label-row">
+              <span>缓存命中率</span>
+              <span id="cache-hit-val" class="cache-badge">—</span>
+            </div>
+            <div class="cache-bar">
+              <div id="cache-bar-read" class="cache-bar-read"></div>
+            </div>
+          </div>
+
+          <dl id="usage-rows" class="kv-list"></dl>
+        </div>
+      </details>
+
+      <!-- 3. Session Stats Card (collapsible in compact mode) -->
+      <details id="sec-stats" class="card collapsible">
+        <summary class="card-summary">
+          <span class="card-title">
+            <svg class="title-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="6"/>
+              <path d="M8 4.75V8l2.25 1.5"/>
+            </svg>
+            会话统计
+          </span>
+          <span class="summary-right">
+            <span id="stats-counts" class="card-title-val">—</span>
+            <svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+          </span>
+        </summary>
+
+        <div class="card-body">
+          <dl id="stats-rows" class="kv-list"></dl>
+
+          <div id="tools-wrap" class="tools-wrap hidden">
+            <div class="section-label">常用工具</div>
+            <div id="tools-chips" class="chips"></div>
+          </div>
+        </div>
+      </details>
+
+      <!-- 4. Context Growth Chart & Step Table (collapsible in compact mode) -->
+      <details id="sec-trend" class="card collapsible">
+        <summary class="card-summary">
+          <span class="card-title">
+            <svg class="title-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 12.5 5.8 8.5l2.7 2.2L14 4"/>
+              <path d="M10.5 4H14v3.5"/>
+            </svg>
+            增长趋势与逐步明细
+          </span>
+          <span class="summary-right">
+            <span id="chart-peak" class="card-title-val">—</span>
+            <svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+          </span>
+        </summary>
+
+        <div class="card-body">
+          <div id="chart-wrap" class="chart-wrap">
+            <svg id="growth-chart" class="growth-chart" viewBox="0 0 320 92" preserveAspectRatio="none"></svg>
+            <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+          </div>
+
+          <div class="steps-header">
+            <div class="mode-switch" role="group" aria-label="明细维度">
+              <button id="detail-turns-btn" type="button" class="mode-btn active" aria-pressed="true">按轮</button>
+              <button id="detail-steps-btn" type="button" class="mode-btn" aria-pressed="false">按步</button>
+            </div>
+            <button id="toggle-steps-btn" type="button" class="link-btn hidden">展开全部</button>
+          </div>
+          <div class="steps-table-wrap">
+            <table class="steps-table">
+              <thead id="steps-thead"></thead>
+              <tbody id="steps-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+    </main>
+  </div>
+
+  <!--SCRIPT-->
+</body>
+</html>

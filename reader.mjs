@@ -1,0 +1,119 @@
+import { createReadStream, statSync, constants } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+import * as zlib from 'node:zlib';
+import { Meter, count } from './meter.mjs';
+import { sessions, sessionFiles, uuid, invalidateSessions } from './sessions.mjs';
+
+const readers = new Map();
+// Keep only the unfinished line and aggregates. Count the history cut in
+// decompressed bytes, including newlines and skipped large records.
+const MAX_LINE = 4 * 1024 * 1024;
+const pendingReads = new Map();
+
+// A compaction can embed megabytes of replacement history. Read only its
+// top-level event header, never a matching string inside a message or tool result.
+function largeEvent(data, start) {
+  const prefix = data.toString('utf8', start, start + 512);
+  const header = /^\s*\{\s*(?:"(?:timestamp|ordinal)"\s*:\s*(?:"[^"]*"|\d+)\s*,\s*)*"type"\s*:\s*"compacted"\s*,/;
+  if (header.test(prefix)) return { type: 'compacted', payload: {} };
+}
+
+async function ingestPart(parts, i, r, id, limit = Infinity) {
+  const { file, st } = parts[i];
+  if (!st.size || limit === 0) return;
+  const compressed = file.endsWith('.zst');
+  if (compressed && !zlib.createZstdDecompress) throw new Error('zstd unsupported');
+  const input = createReadStream(file, {
+    flags: constants.O_RDONLY | constants.O_NOFOLLOW,
+    start: compressed ? 0 : r.offset,
+    end: compressed ? st.size - 1 : Math.min(st.size, limit) - 1,
+    highWaterMark: 256 * 1024,
+  });
+  const transforms = compressed ? [zlib.createZstdDecompress({ chunkSize: 256 * 1024 })] : [];
+  await pipeline(input, ...transforms, async (chunks) => {
+    for await (const chunk of chunks) {
+      if (r.offset >= limit) continue; // Drain the compressed stream without parsing the discarded tail.
+      const n = Math.min(chunk.length, limit - r.offset);
+      const data = Buffer.concat([r.rest, chunk.subarray(0, n)]);
+      let start = 0, end;
+      while ((end = data.indexOf(10, start)) >= 0) {
+        let event = r.skippedEvent;
+        if (!r.skip && end - start > MAX_LINE) {
+          event = largeEvent(data, start);
+        } else if (!r.skip) {
+          try {
+            event = JSON.parse(data.toString('utf8', start, end));
+          } catch {}
+        }
+        if (r.offset === r.rest.length && start === 0 && event?.type === 'session_meta') {
+          const meta = event.payload;
+          if (meta?.id && meta.id !== id) throw new Error('thread mismatch');
+          const base = meta?.history_base;
+          // A continuation replaces the previous tail. Never import another thread.
+          if (i > 0 && base?.thread_id === id && Number.isSafeInteger(base.end_byte_offset)
+              && base.end_byte_offset > 0) {
+            await ingestPart(parts, i - 1, { meter: r.meter, offset: 0, rest: Buffer.alloc(0) },
+              id, base.end_byte_offset);
+          }
+        }
+        if (event?.payload) r.meter.ingest(event);
+        r.skip = false;
+        r.skippedEvent = undefined;
+        start = end + 1;
+      }
+      if (!r.skip && data.length - start > MAX_LINE) {
+        r.skippedEvent = largeEvent(data, start);
+        r.skip = true;
+      }
+      r.rest = r.skip ? Buffer.alloc(0) : Buffer.from(data.subarray(start));
+      r.offset += n;
+    }
+  });
+}
+
+async function update(id, files, windowOverride, etag, conversations) {
+  const parts = files.map(file => ({ file, st: statSync(file) }));
+  const { file, st } = parts.at(-1);
+  const signature = parts.map(({ st }) => [st.ino, st.size, st.mtimeMs].join(':'));
+  const key = [id, ...signature, count(windowOverride)].join(':');
+  if (key === etag) return { unchanged: true, conversations };
+  const baseKey = signature.slice(0, -1).join(':');
+  let r = readers.get(id);
+  readers.delete(id);
+  if (!r || r.baseKey !== baseKey || r.file !== file || r.ino !== st.ino ||
+      st.size < r.size || (st.size === r.size && st.mtimeMs !== r.time) ||
+      (file.endsWith('.zst') && st.size !== r.size)) {
+    r = { file, baseKey, ino: st.ino, offset: 0, meter: new Meter(), rest: Buffer.alloc(0) };
+  }
+  if (st.size !== r.size) await ingestPart(parts, parts.length - 1, r, id);
+  r.size = st.size;
+  r.time = st.mtimeMs;
+  readers.set(id, r);
+  if (readers.size > 4) readers.delete(readers.keys().next().value);
+  return { ...r.meter.snapshot(id, windowOverride), etag: key, conversations };
+}
+
+export async function readMeter({ conversationId, windowOverride = 0, etag } = {}) {
+  const requested = conversationId || process.env.CODEX_THREAD_ID;
+  const conversations = sessions();
+  const empty = (reason) => ({ found: false, reason, conversations });
+  if (!requested) return empty('宿主未提供当前会话 ID，请在上方选择本机会话。');
+  if (typeof requested !== 'string' || !uuid.test(requested)) return empty('需要有效的 Codex 会话 UUID。');
+  const id = requested.toLowerCase();
+  const files = sessionFiles(id);
+  if (!files.length) return empty('本机没有找到该会话日志。新会话可能需要等待几秒。');
+  // Serialize reads of the same mutable parser, while other threads remain responsive.
+  const current = (pendingReads.get(id) || Promise.resolve()).catch(() => {}).then(
+    () => update(id, files, windowOverride, etag, conversations));
+  pendingReads.set(id, current);
+  try {
+    return await current;
+  } catch (error) {
+    if (error.message === 'zstd unsupported') return empty('读取压缩会话需要支持 Zstd 的 Node.js 版本。');
+    if (error.message === 'thread mismatch') return empty('日志中的会话 ID 与所选会话不一致。');
+    if (error.code === 'ENOENT') invalidateSessions();
+    return empty('无法读取本机会话日志，请检查日志格式、CODEX_HOME 和文件权限。');
+  } finally {
+    if (pendingReads.get(id) === current) pendingReads.delete(id);
+  }
+}

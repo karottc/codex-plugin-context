@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "context-meter",
+  "version": "1.3.5",
+  "description": "只读分析本机 Codex 会话日志，展示上下文窗口、缓存、增长趋势和每轮耗时。",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Context Meter",
+        "shortDescription": "查看上下文占用、缓存命中和每轮耗时",
+        "longDescription": "从侧栏、会话面板或聊天卡片查看本地 Codex 统计，支持紧凑模式、详细模式和手动选择会话。",
+        "developerName": "karottc",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Interactive"],
+        "logo": "./assets/logo.svg",
+        "composerIcon": "./assets/logo.svg",
+        "defaultPrompt": ["打开当前对话的上下文面板", "查看本轮耗时和缓存命中率"]
+      }
+    }
+  }
+}
